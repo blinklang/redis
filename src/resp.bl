@@ -1,0 +1,429 @@
+@module("resp")
+
+/// Represents a value in the RESP (Redis Serialization Protocol) wire format.
+pub type RedisValue {
+    SimpleStr(value: Str)
+    BulkStr(value: Str)
+    Integer(value: Int)
+    Array(items: List[RedisValue])
+    Error(value: Str)
+    NullBulk
+    NullArray
+}
+
+type ParseResult {
+    value: RedisValue
+    offset: Int
+}
+
+/// Encodes a RedisValue into its RESP wire-format string representation.
+pub fn serialize(value: RedisValue) -> Str {
+    let mut sb = StringBuilder.new()
+    serialize_into(sb, value)
+    sb.to_str()
+}
+
+fn serialize_into(sb: StringBuilder, value: RedisValue) {
+    match value {
+        SimpleStr(v) => {
+            sb.write("+")
+            sb.write(v)
+            sb.write("\r\n")
+        }
+        Error(v) => {
+            sb.write("-")
+            sb.write(v)
+            sb.write("\r\n")
+        }
+        Integer(v) => {
+            sb.write(":")
+            sb.write(int_to_str(v))
+            sb.write("\r\n")
+        }
+        BulkStr(v) => {
+            sb.write("$")
+            sb.write(int_to_str(v.len()))
+            sb.write("\r\n")
+            sb.write(v)
+            sb.write("\r\n")
+        }
+        NullBulk => {
+            sb.write("$-1\r\n")
+        }
+        NullArray => {
+            sb.write("*-1\r\n")
+        }
+        Array(items) => {
+            sb.write("*")
+            sb.write(int_to_str(items.len()))
+            sb.write("\r\n")
+            for item in items {
+                serialize_into(sb, item)
+            }
+        }
+    }
+}
+
+/// Encodes a list of string arguments as a RESP array of bulk strings,
+/// suitable for sending a command to a Redis server.
+pub fn serialize_command(args: List[Str]) -> Str {
+    let mut sb = StringBuilder.new()
+    sb.write("*")
+    sb.write(int_to_str(args.len()))
+    sb.write("\r\n")
+    for arg in args {
+        sb.write("$")
+        sb.write(int_to_str(arg.len()))
+        sb.write("\r\n")
+        sb.write(arg)
+        sb.write("\r\n")
+    }
+    sb.to_str()
+}
+
+/// Parses a complete RESP message from the input string. Returns Err if
+/// the input is malformed or contains an unknown type byte.
+pub fn parse(input: Str) -> Result[RedisValue, Str] {
+    let result = parse_at(input, 0)?
+    Ok(result.value)
+}
+
+/// Like parse(), but also returns the byte offset where parsing ended.
+/// Useful for streaming reads where the buffer may contain trailing data.
+pub fn parse_response(input: Str) -> Result[ParseResult, Str] {
+    parse_at(input, 0)
+}
+
+fn parse_at(input: Str, offset: Int) -> Result[ParseResult, Str] {
+    if offset >= input.len() {
+        return Err("unexpected end of input")
+    }
+    let ch = input.char_at(offset)
+    if ch == 43 {
+        parse_simple_string(input, offset + 1)
+    } else if ch == 45 {
+        parse_error(input, offset + 1)
+    } else if ch == 58 {
+        parse_integer(input, offset + 1)
+    } else if ch == 36 {
+        parse_bulk_string(input, offset + 1)
+    } else if ch == 42 {
+        parse_array(input, offset + 1)
+    } else {
+        Err("unknown RESP type byte: {int_to_str(ch)}")
+    }
+}
+
+fn find_crlf(input: Str, offset: Int) -> Result[Int, Str] {
+    let remaining = input.slice(offset, input.len())
+    let idx = remaining.index_of("\r\n")
+    if idx == -1 {
+        Err("expected \\r\\n not found")
+    } else {
+        Ok(offset + idx)
+    }
+}
+
+fn parse_simple_string(input: Str, offset: Int) -> Result[ParseResult, Str] {
+    let crlf = find_crlf(input, offset)?
+    let value = input.slice(offset, crlf)
+    Ok(ParseResult { value: RedisValue.SimpleStr(value), offset: crlf + 2 })
+}
+
+fn parse_error(input: Str, offset: Int) -> Result[ParseResult, Str] {
+    let crlf = find_crlf(input, offset)?
+    let value = input.slice(offset, crlf)
+    Ok(ParseResult { value: RedisValue.Error(value), offset: crlf + 2 })
+}
+
+fn parse_integer(input: Str, offset: Int) -> Result[ParseResult, Str] {
+    let crlf = find_crlf(input, offset)?
+    let num_str = input.slice(offset, crlf)
+    let value = parse_int(num_str)
+    Ok(ParseResult { value: RedisValue.Integer(value), offset: crlf + 2 })
+}
+
+fn parse_bulk_string(input: Str, offset: Int) -> Result[ParseResult, Str] {
+    let crlf = find_crlf(input, offset)?
+    let len_str = input.slice(offset, crlf)
+    let len = parse_int(len_str)
+    if len == -1 {
+        Ok(ParseResult { value: RedisValue.NullBulk, offset: crlf + 2 })
+    } else {
+        let start = crlf + 2
+        let value = input.slice(start, start + len)
+        Ok(ParseResult { value: RedisValue.BulkStr(value), offset: start + len + 2 })
+    }
+}
+
+fn parse_array(input: Str, offset: Int) -> Result[ParseResult, Str] {
+    let crlf = find_crlf(input, offset)?
+    let len_str = input.slice(offset, crlf)
+    let len = parse_int(len_str)
+    if len == -1 {
+        Ok(ParseResult { value: RedisValue.NullArray, offset: crlf + 2 })
+    } else {
+        let mut items: List[RedisValue] = []
+        let mut pos = crlf + 2
+        let mut i = 0
+        while i < len {
+            let result = parse_at(input, pos)?
+            items.push(result.value)
+            pos = result.offset
+            i = i + 1
+        }
+        Ok(ParseResult { value: RedisValue.Array(items), offset: pos })
+    }
+}
+
+// --- Tests ---
+
+test "serialize simple string" {
+    let result = serialize(RedisValue.SimpleStr("OK"))
+    assert_eq(result, "+OK\r\n")
+}
+
+test "serialize error" {
+    let result = serialize(RedisValue.Error("ERR bad command"))
+    assert_eq(result, "-ERR bad command\r\n")
+}
+
+test "serialize integer" {
+    let result = serialize(RedisValue.Integer(42))
+    assert_eq(result, ":42\r\n")
+}
+
+test "serialize negative integer" {
+    let result = serialize(RedisValue.Integer(-1))
+    assert_eq(result, ":-1\r\n")
+}
+
+test "serialize bulk string" {
+    let result = serialize(RedisValue.BulkStr("hello"))
+    assert_eq(result, "$5\r\nhello\r\n")
+}
+
+test "serialize empty bulk string" {
+    let result = serialize(RedisValue.BulkStr(""))
+    assert_eq(result, "$0\r\n\r\n")
+}
+
+test "serialize null bulk" {
+    let result = serialize(RedisValue.NullBulk)
+    assert_eq(result, "$-1\r\n")
+}
+
+test "serialize null array" {
+    let result = serialize(RedisValue.NullArray)
+    assert_eq(result, "*-1\r\n")
+}
+
+test "serialize empty array" {
+    let result = serialize(RedisValue.Array([]))
+    assert_eq(result, "*0\r\n")
+}
+
+test "serialize array of bulk strings" {
+    let items = [RedisValue.BulkStr("foo"), RedisValue.BulkStr("bar")]
+    let result = serialize(RedisValue.Array(items))
+    assert_eq(result, "*2\r\n$3\r\nfoo\r\n$3\r\nbar\r\n")
+}
+
+test "serialize command" {
+    let result = serialize_command(["SET", "key", "value"])
+    assert_eq(result, "*3\r\n$3\r\nSET\r\n$3\r\nkey\r\n$5\r\nvalue\r\n")
+}
+
+test "parse simple string" {
+    let result = parse("+OK\r\n")
+    match result {
+        Ok(v) => match v {
+            SimpleStr(s) => assert_eq(s, "OK")
+            _ => assert(false)
+        }
+        Err(_e) => assert(false)
+    }
+}
+
+test "parse error" {
+    let result = parse("-ERR bad command\r\n")
+    match result {
+        Ok(v) => match v {
+            Error(s) => assert_eq(s, "ERR bad command")
+            _ => assert(false)
+        }
+        Err(_e) => assert(false)
+    }
+}
+
+test "parse integer" {
+    let result = parse(":1000\r\n")
+    match result {
+        Ok(v) => match v {
+            Integer(n) => assert_eq(n, 1000)
+            _ => assert(false)
+        }
+        Err(_e) => assert(false)
+    }
+}
+
+test "parse negative integer" {
+    let result = parse(":-5\r\n")
+    match result {
+        Ok(v) => match v {
+            Integer(n) => assert_eq(n, -5)
+            _ => assert(false)
+        }
+        Err(_e) => assert(false)
+    }
+}
+
+test "parse bulk string" {
+    let result = parse("$6\r\nfoobar\r\n")
+    match result {
+        Ok(v) => match v {
+            BulkStr(s) => assert_eq(s, "foobar")
+            _ => assert(false)
+        }
+        Err(_e) => assert(false)
+    }
+}
+
+test "parse null bulk string" {
+    let result = parse("$-1\r\n")
+    match result {
+        Ok(v) => match v {
+            NullBulk => assert(true)
+            _ => assert(false)
+        }
+        Err(_e) => assert(false)
+    }
+}
+
+test "parse array" {
+    let result = parse("*2\r\n$3\r\nfoo\r\n$3\r\nbar\r\n")
+    match result {
+        Ok(v) => match v {
+            Array(items) => {
+                assert_eq(items.len(), 2)
+                match items.get(0) ?? RedisValue.NullBulk {
+                    BulkStr(s) => assert_eq(s, "foo")
+                    _ => assert(false)
+                }
+                match items.get(1) ?? RedisValue.NullBulk {
+                    BulkStr(s) => assert_eq(s, "bar")
+                    _ => assert(false)
+                }
+            }
+            _ => assert(false)
+        }
+        Err(_e) => assert(false)
+    }
+}
+
+test "parse empty array" {
+    let result = parse("*0\r\n")
+    match result {
+        Ok(v) => match v {
+            Array(items) => assert_eq(items.len(), 0)
+            _ => assert(false)
+        }
+        Err(_e) => assert(false)
+    }
+}
+
+test "parse null array" {
+    let result = parse("*-1\r\n")
+    match result {
+        Ok(v) => match v {
+            NullArray => assert(true)
+            _ => assert(false)
+        }
+        Err(_e) => assert(false)
+    }
+}
+
+test "roundtrip simple string" {
+    let original = RedisValue.SimpleStr("hello")
+    let serialized = serialize(original)
+    let parsed = parse(serialized)
+    match parsed {
+        Ok(v) => match v {
+            SimpleStr(s) => assert_eq(s, "hello")
+            _ => assert(false)
+        }
+        Err(_e) => assert(false)
+    }
+}
+
+test "roundtrip bulk string" {
+    let original = RedisValue.BulkStr("test data")
+    let serialized = serialize(original)
+    let parsed = parse(serialized)
+    match parsed {
+        Ok(v) => match v {
+            BulkStr(s) => assert_eq(s, "test data")
+            _ => assert(false)
+        }
+        Err(_e) => assert(false)
+    }
+}
+
+test "roundtrip integer" {
+    let original = RedisValue.Integer(9999)
+    let serialized = serialize(original)
+    let parsed = parse(serialized)
+    match parsed {
+        Ok(v) => match v {
+            Integer(n) => assert_eq(n, 9999)
+            _ => assert(false)
+        }
+        Err(_e) => assert(false)
+    }
+}
+
+test "roundtrip array" {
+    let items = [RedisValue.BulkStr("hello"), RedisValue.BulkStr("world")]
+    let original = RedisValue.Array(items)
+    let serialized = serialize(original)
+    let parsed = parse(serialized)
+    match parsed {
+        Ok(v) => match v {
+            Array(parsed_items) => {
+                assert_eq(parsed_items.len(), 2)
+                match parsed_items.get(0) ?? RedisValue.NullBulk {
+                    BulkStr(s) => assert_eq(s, "hello")
+                    _ => assert(false)
+                }
+            }
+            _ => assert(false)
+        }
+        Err(_e) => assert(false)
+    }
+}
+
+test "roundtrip nested array" {
+    let inner = RedisValue.Array([RedisValue.Integer(1), RedisValue.Integer(2)])
+    let outer = RedisValue.Array([inner, RedisValue.BulkStr("end")])
+    let serialized = serialize(outer)
+    let parsed = parse(serialized)
+    match parsed {
+        Ok(v) => match v {
+            Array(items) => {
+                assert_eq(items.len(), 2)
+                match items.get(0) ?? RedisValue.NullBulk {
+                    Array(inner_items) => {
+                        assert_eq(inner_items.len(), 2)
+                        match inner_items.get(0) ?? RedisValue.NullBulk {
+                            Integer(n) => assert_eq(n, 1)
+                            _ => assert(false)
+                        }
+                    }
+                    _ => assert(false)
+                }
+            }
+            _ => assert(false)
+        }
+        Err(_e) => assert(false)
+    }
+}

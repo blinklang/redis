@@ -1,0 +1,7 @@
+@module("redis")
+/// Redis client library for Blink. Provides RESP protocol serialization,
+/// connection management, and typed wrappers for common Redis commands.
+
+pub import resp
+pub import command
+pub import client

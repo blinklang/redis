@@ -1,0 +1,106 @@
+@module("command")
+
+// Core commands
+pub fn cmd_ping() -> List[Str] { ["PING"] }
+pub fn cmd_get(key: Str) -> List[Str] { ["GET", key] }
+pub fn cmd_set(key: Str, value: Str) -> List[Str] { ["SET", key, value] }
+pub fn cmd_set_ex(key: Str, value: Str, seconds: Int) -> List[Str] { ["SET", key, value, "EX", int_to_str(seconds)] }
+pub fn cmd_del(key_list: List[Str]) -> List[Str] {
+    let mut args: List[Str] = ["DEL"]
+    for key in key_list {
+        args.push(key)
+    }
+    args
+}
+pub fn cmd_exists(key: Str) -> List[Str] { ["EXISTS", key] }
+pub fn cmd_expire(key: Str, seconds: Int) -> List[Str] { ["EXPIRE", key, int_to_str(seconds)] }
+pub fn cmd_ttl(key: Str) -> List[Str] { ["TTL", key] }
+pub fn cmd_incr(key: Str) -> List[Str] { ["INCR", key] }
+pub fn cmd_decr(key: Str) -> List[Str] { ["DECR", key] }
+pub fn cmd_keys(pattern: Str) -> List[Str] { ["KEYS", pattern] }
+
+// Hash commands
+pub fn cmd_hget(key: Str, field: Str) -> List[Str] { ["HGET", key, field] }
+pub fn cmd_hset(key: Str, field: Str, value: Str) -> List[Str] { ["HSET", key, field, value] }
+pub fn cmd_hdel(key: Str, field: Str) -> List[Str] { ["HDEL", key, field] }
+pub fn cmd_hgetall(key: Str) -> List[Str] { ["HGETALL", key] }
+
+// List commands
+pub fn cmd_lpush(key: Str, value: Str) -> List[Str] { ["LPUSH", key, value] }
+pub fn cmd_rpush(key: Str, value: Str) -> List[Str] { ["RPUSH", key, value] }
+pub fn cmd_lpop(key: Str) -> List[Str] { ["LPOP", key] }
+pub fn cmd_rpop(key: Str) -> List[Str] { ["RPOP", key] }
+pub fn cmd_lrange(key: Str, start: Int, stop: Int) -> List[Str] { ["LRANGE", key, int_to_str(start), int_to_str(stop)] }
+
+// Set commands
+pub fn cmd_sadd(key: Str, member: Str) -> List[Str] { ["SADD", key, member] }
+pub fn cmd_srem(key: Str, member: Str) -> List[Str] { ["SREM", key, member] }
+pub fn cmd_smembers(key: Str) -> List[Str] { ["SMEMBERS", key] }
+
+// Pub/Sub commands
+pub fn cmd_publish(channel: Str, message: Str) -> List[Str] { ["PUBLISH", channel, message] }
+pub fn cmd_subscribe(channel: Str) -> List[Str] { ["SUBSCRIBE", channel] }
+
+// Transaction commands
+pub fn cmd_multi() -> List[Str] { ["MULTI"] }
+pub fn cmd_exec() -> List[Str] { ["EXEC"] }
+pub fn cmd_discard() -> List[Str] { ["DISCARD"] }
+
+// --- Tests ---
+
+test "ping command" {
+    let args = cmd_ping()
+    assert_eq(args.len(), 1)
+    assert_eq(args.get(0) ?? "", "PING")
+}
+
+test "get command" {
+    let args = cmd_get("mykey")
+    assert_eq(args.len(), 2)
+    assert_eq(args.get(0) ?? "", "GET")
+    assert_eq(args.get(1) ?? "", "mykey")
+}
+
+test "set command" {
+    let args = cmd_set("mykey", "myval")
+    assert_eq(args.len(), 3)
+    assert_eq(args.get(0) ?? "", "SET")
+    assert_eq(args.get(1) ?? "", "mykey")
+    assert_eq(args.get(2) ?? "", "myval")
+}
+
+test "set_ex command" {
+    let args = cmd_set_ex("mykey", "myval", 60)
+    assert_eq(args.len(), 5)
+    assert_eq(args.get(0) ?? "", "SET")
+    assert_eq(args.get(3) ?? "", "EX")
+    assert_eq(args.get(4) ?? "", "60")
+}
+
+test "del command with multiple keys" {
+    let args = cmd_del(["k1", "k2", "k3"])
+    assert_eq(args.len(), 4)
+    assert_eq(args.get(0) ?? "", "DEL")
+    assert_eq(args.get(1) ?? "", "k1")
+}
+
+test "hset command" {
+    let args = cmd_hset("hash", "field", "value")
+    assert_eq(args.len(), 4)
+    assert_eq(args.get(0) ?? "", "HSET")
+    assert_eq(args.get(1) ?? "", "hash")
+}
+
+test "lrange command" {
+    let args = cmd_lrange("mylist", 0, -1)
+    assert_eq(args.len(), 4)
+    assert_eq(args.get(0) ?? "", "LRANGE")
+    assert_eq(args.get(2) ?? "", "0")
+    assert_eq(args.get(3) ?? "", "-1")
+}
+
+test "multi command" {
+    let args = cmd_multi()
+    assert_eq(args.len(), 1)
+    assert_eq(args.get(0) ?? "", "MULTI")
+}

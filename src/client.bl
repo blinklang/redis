@@ -1,0 +1,408 @@
+@module("client")
+
+import std.net
+import resp
+import resp.{RedisValue}
+import command
+
+/// Error type for Redis operations. Network covers connection failures,
+/// Protocol covers unexpected response formats, Server covers Redis error replies.
+pub type RedisError {
+    Network(message: Str)
+    Protocol(message: Str)
+    Server(message: Str)
+}
+
+/// A connected Redis client. Wraps a TCP socket and implements Closeable.
+pub type RedisClient {
+    socket: TcpSocket
+}
+
+impl Closeable for RedisClient {
+    fn close(self) {
+        self.socket.close()
+    }
+}
+
+/// Opens a TCP connection to a Redis server. Sets a 5-second socket timeout.
+pub fn connect(host: Str, port: Int) -> Result[RedisClient, RedisError] {
+    let result = net.tcp_connect(host, port)
+    match result {
+        Ok(socket) => {
+            socket.set_timeout(5000)
+            Ok(RedisClient { socket: socket })
+        }
+        Err(err) => {
+            let msg = match err {
+                NetError.Timeout(m) => m
+                NetError.ConnectionRefused(m) => m
+                NetError.DnsFailure(m) => m
+                _ => "connection failed"
+            }
+            Err(RedisError.Network(msg))
+        }
+    }
+}
+
+/// Closes the underlying TCP connection. The client must not be used after this.
+pub fn close(client: RedisClient) {
+    client.socket.close()
+}
+
+fn send_command(client: RedisClient, args: List[Str]) -> Result[resp.RedisValue, RedisError] {
+    let data = resp.serialize_command(args)
+    client.socket.write(data)
+    read_response(client)
+}
+
+fn read_response(client: RedisClient) -> Result[resp.RedisValue, RedisError] {
+    let mut data = ""
+    let mut attempts = 0
+    loop {
+        let chunk = client.socket.read(65536)
+        if chunk.is_empty() {
+            return Err(RedisError.Network("connection closed"))
+        }
+        data = "{data}{chunk}"
+        let result = resp.parse(data)
+        if result.is_ok() {
+            let value = result.unwrap()
+            match value {
+                Error(msg) => return Err(RedisError.Server(msg))
+                _ => return Ok(value)
+            }
+        }
+        attempts = attempts + 1
+        if attempts > 100 {
+            return Err(RedisError.Protocol("response too large or malformed"))
+        }
+    }
+}
+
+fn extract_str(value: resp.RedisValue) -> Result[Str, RedisError] {
+    match value {
+        SimpleStr(s) => Ok(s)
+        BulkStr(s) => Ok(s)
+        _ => Err(RedisError.Protocol("expected string response"))
+    }
+}
+
+fn extract_int(value: resp.RedisValue) -> Result[Int, RedisError] {
+    match value {
+        Integer(n) => Ok(n)
+        _ => Err(RedisError.Protocol("expected integer response"))
+    }
+}
+
+fn extract_optional_str(value: resp.RedisValue) -> Result[Option[Str], RedisError] {
+    match value {
+        BulkStr(s) => Ok(Some(s))
+        SimpleStr(s) => Ok(Some(s))
+        NullBulk => Ok(None)
+        _ => Err(RedisError.Protocol("expected string or null response"))
+    }
+}
+
+fn extract_str_list(value: resp.RedisValue) -> Result[List[Str], RedisError] {
+    match value {
+        Array(items) => {
+            let mut result: List[Str] = []
+            for item in items {
+                match item {
+                    BulkStr(s) => result.push(s)
+                    SimpleStr(s) => result.push(s)
+                    Integer(n) => result.push(int_to_str(n))
+                    NullBulk => result.push("")
+                    _ => result.push("")
+                }
+            }
+            Ok(result)
+        }
+        _ => Err(RedisError.Protocol("expected array response"))
+    }
+}
+
+fn extract_str_map(value: resp.RedisValue) -> Result[Map[Str, Str], RedisError] {
+    match value {
+        Array(items) => {
+            let mut result: Map[Str, Str] = Map()
+            let mut i = 0
+            while i + 1 < items.len() {
+                let key = match items.get(i) ?? RedisValue.NullBulk {
+                    BulkStr(s) => s
+                    SimpleStr(s) => s
+                    _ => ""
+                }
+                let val = match items.get(i + 1) ?? RedisValue.NullBulk {
+                    BulkStr(s) => s
+                    SimpleStr(s) => s
+                    _ => ""
+                }
+                result.set(key, val)
+                i = i + 2
+            }
+            Ok(result)
+        }
+        _ => Err(RedisError.Protocol("expected array response"))
+    }
+}
+
+// --- Core commands ---
+
+/// Sends PING and returns the server's reply (typically "PONG").
+pub fn ping(client: RedisClient) -> Result[Str, RedisError] {
+    let value = send_command(client, command.cmd_ping())?
+    extract_str(value)
+}
+
+/// Returns the value for key, or None if it doesn't exist.
+pub fn get(client: RedisClient, key: Str) -> Result[Option[Str], RedisError] {
+    let value = send_command(client, command.cmd_get(key))?
+    extract_optional_str(value)
+}
+
+/// Sets key to val. Returns "OK" on success.
+pub fn set(client: RedisClient, key: Str, val: Str) -> Result[Str, RedisError] {
+    let value = send_command(client, command.cmd_set(key, val))?
+    extract_str(value)
+}
+
+/// Sets key to val with an expiration in seconds. Returns "OK" on success.
+pub fn set_ex(client: RedisClient, key: Str, val: Str, seconds: Int) -> Result[Str, RedisError] {
+    let value = send_command(client, command.cmd_set_ex(key, val, seconds))?
+    extract_str(value)
+}
+
+/// Deletes one or more keys. Returns the number of keys that were removed.
+pub fn del(client: RedisClient, key_list: List[Str]) -> Result[Int, RedisError] {
+    let value = send_command(client, command.cmd_del(key_list))?
+    extract_int(value)
+}
+
+/// Returns 1 if key exists, 0 otherwise.
+pub fn exists(client: RedisClient, key: Str) -> Result[Int, RedisError] {
+    let value = send_command(client, command.cmd_exists(key))?
+    extract_int(value)
+}
+
+/// Sets a timeout on key. Returns 1 if the timeout was set, 0 if key does not exist.
+pub fn expire(client: RedisClient, key: Str, seconds: Int) -> Result[Int, RedisError] {
+    let value = send_command(client, command.cmd_expire(key, seconds))?
+    extract_int(value)
+}
+
+/// Returns remaining time-to-live in seconds. -1 if no expiry, -2 if key doesn't exist.
+pub fn ttl(client: RedisClient, key: Str) -> Result[Int, RedisError] {
+    let value = send_command(client, command.cmd_ttl(key))?
+    extract_int(value)
+}
+
+/// Atomically increments the integer at key by 1. Returns the new value.
+/// Creates the key with value 1 if it doesn't exist.
+pub fn incr(client: RedisClient, key: Str) -> Result[Int, RedisError] {
+    let value = send_command(client, command.cmd_incr(key))?
+    extract_int(value)
+}
+
+/// Atomically decrements the integer at key by 1. Returns the new value.
+/// Creates the key with value -1 if it doesn't exist.
+pub fn decr(client: RedisClient, key: Str) -> Result[Int, RedisError] {
+    let value = send_command(client, command.cmd_decr(key))?
+    extract_int(value)
+}
+
+/// Returns all keys matching a glob-style pattern (e.g. "user:*").
+/// Warning: blocks the server on large keyspaces -- prefer SCAN in production.
+pub fn keys(client: RedisClient, pattern: Str) -> Result[List[Str], RedisError] {
+    let value = send_command(client, command.cmd_keys(pattern))?
+    extract_str_list(value)
+}
+
+// --- Hash commands ---
+
+/// Returns the value of a hash field, or None if the field or key doesn't exist.
+pub fn hget(client: RedisClient, key: Str, field: Str) -> Result[Option[Str], RedisError] {
+    let value = send_command(client, command.cmd_hget(key, field))?
+    extract_optional_str(value)
+}
+
+/// Sets a hash field to val. Returns 1 if the field is new, 0 if it was updated.
+pub fn hset(client: RedisClient, key: Str, field: Str, val: Str) -> Result[Int, RedisError] {
+    let value = send_command(client, command.cmd_hset(key, field, val))?
+    extract_int(value)
+}
+
+/// Removes a field from a hash. Returns 1 if the field existed, 0 otherwise.
+pub fn hdel(client: RedisClient, key: Str, field: Str) -> Result[Int, RedisError] {
+    let value = send_command(client, command.cmd_hdel(key, field))?
+    extract_int(value)
+}
+
+/// Returns all field-value pairs in a hash as a Map. Empty map if key doesn't exist.
+pub fn hgetall(client: RedisClient, key: Str) -> Result[Map[Str, Str], RedisError] {
+    let value = send_command(client, command.cmd_hgetall(key))?
+    extract_str_map(value)
+}
+
+// --- List commands ---
+
+/// Pushes a value onto the head (left) of a list. Returns the new list length.
+pub fn lpush(client: RedisClient, key: Str, val: Str) -> Result[Int, RedisError] {
+    let value = send_command(client, command.cmd_lpush(key, val))?
+    extract_int(value)
+}
+
+/// Pushes a value onto the tail (right) of a list. Returns the new list length.
+pub fn rpush(client: RedisClient, key: Str, val: Str) -> Result[Int, RedisError] {
+    let value = send_command(client, command.cmd_rpush(key, val))?
+    extract_int(value)
+}
+
+/// Removes and returns the first element of a list, or None if the list is empty.
+pub fn lpop(client: RedisClient, key: Str) -> Result[Option[Str], RedisError] {
+    let value = send_command(client, command.cmd_lpop(key))?
+    extract_optional_str(value)
+}
+
+/// Removes and returns the last element of a list, or None if the list is empty.
+pub fn rpop(client: RedisClient, key: Str) -> Result[Option[Str], RedisError] {
+    let value = send_command(client, command.cmd_rpop(key))?
+    extract_optional_str(value)
+}
+
+/// Returns elements from a list between start and stop (inclusive). Use -1 for the last element.
+pub fn lrange(client: RedisClient, key: Str, start: Int, stop: Int) -> Result[List[Str], RedisError] {
+    let value = send_command(client, command.cmd_lrange(key, start, stop))?
+    extract_str_list(value)
+}
+
+// --- Set commands ---
+
+/// Adds a member to a set. Returns 1 if added, 0 if already present.
+pub fn sadd(client: RedisClient, key: Str, member: Str) -> Result[Int, RedisError] {
+    let value = send_command(client, command.cmd_sadd(key, member))?
+    extract_int(value)
+}
+
+/// Removes a member from a set. Returns 1 if removed, 0 if not a member.
+pub fn srem(client: RedisClient, key: Str, member: Str) -> Result[Int, RedisError] {
+    let value = send_command(client, command.cmd_srem(key, member))?
+    extract_int(value)
+}
+
+/// Returns all members of a set. Order is not guaranteed.
+pub fn smembers(client: RedisClient, key: Str) -> Result[List[Str], RedisError] {
+    let value = send_command(client, command.cmd_smembers(key))?
+    extract_str_list(value)
+}
+
+// --- Pub/Sub ---
+
+/// Publishes a message to a channel. Returns the number of subscribers that received it.
+pub fn publish(client: RedisClient, channel: Str, message: Str) -> Result[Int, RedisError] {
+    let value = send_command(client, command.cmd_publish(channel, message))?
+    extract_int(value)
+}
+
+// --- Transactions ---
+
+/// Starts a transaction. Subsequent commands are queued until exec() or discard().
+pub fn multi(client: RedisClient) -> Result[Str, RedisError] {
+    let value = send_command(client, command.cmd_multi())?
+    extract_str(value)
+}
+
+/// Executes all queued commands in a transaction. Returns the raw RESP array of results.
+pub fn exec(client: RedisClient) -> Result[resp.RedisValue, RedisError] {
+    send_command(client, command.cmd_exec())
+}
+
+/// Discards all queued commands in a transaction. Returns "OK".
+pub fn discard(client: RedisClient) -> Result[Str, RedisError] {
+    let value = send_command(client, command.cmd_discard())?
+    extract_str(value)
+}
+
+// --- Tests ---
+
+test "extract_str from SimpleStr" {
+    let value = RedisValue.SimpleStr("OK")
+    let result = extract_str(value)
+    assert_eq(result.unwrap(), "OK")
+}
+
+test "extract_str from BulkStr" {
+    let value = RedisValue.BulkStr("hello")
+    let result = extract_str(value)
+    assert_eq(result.unwrap(), "hello")
+}
+
+test "extract_str rejects Integer" {
+    let value = RedisValue.Integer(42)
+    let result = extract_str(value)
+    assert(result.is_err())
+}
+
+test "extract_int from Integer" {
+    let value = RedisValue.Integer(42)
+    let result = extract_int(value)
+    assert_eq(result.unwrap(), 42)
+}
+
+test "extract_int rejects BulkStr" {
+    let value = RedisValue.BulkStr("hello")
+    let result = extract_int(value)
+    assert(result.is_err())
+}
+
+test "extract_optional_str from BulkStr" {
+    let value = RedisValue.BulkStr("hello")
+    let result = extract_optional_str(value)
+    assert_eq(result.unwrap() ?? "", "hello")
+}
+
+test "extract_optional_str from NullBulk returns None" {
+    let value = RedisValue.NullBulk
+    let result = extract_optional_str(value)
+    assert(result.is_ok())
+    let opt = result.unwrap()
+    match opt {
+        None => assert(true)
+        Some(_s) => assert(false)
+    }
+}
+
+test "extract_str_list from Array" {
+    let items = [RedisValue.BulkStr("a"), RedisValue.BulkStr("b"), RedisValue.Integer(3)]
+    let value = RedisValue.Array(items)
+    let result = extract_str_list(value)
+    let list = result.unwrap()
+    assert_eq(list.len(), 3)
+    assert_eq(list.get(0) ?? "", "a")
+    assert_eq(list.get(1) ?? "", "b")
+    assert_eq(list.get(2) ?? "", "3")
+}
+
+test "extract_str_list rejects non-Array" {
+    let value = RedisValue.SimpleStr("OK")
+    let result = extract_str_list(value)
+    assert(result.is_err())
+}
+
+test "extract_str_map from Array of pairs" {
+    let items = [
+        RedisValue.BulkStr("name"), RedisValue.BulkStr("alice"),
+        RedisValue.BulkStr("age"), RedisValue.BulkStr("30")
+    ]
+    let value = RedisValue.Array(items)
+    let result = extract_str_map(value)
+    let map = result.unwrap()
+    assert_eq(map.get("name"), "alice")
+    assert_eq(map.get("age"), "30")
+}
+
+test "extract_str_map rejects non-Array" {
+    let value = RedisValue.Integer(1)
+    let result = extract_str_map(value)
+    assert(result.is_err())
+}
